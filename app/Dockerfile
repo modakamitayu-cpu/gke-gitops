@@ -1,7 +1,23 @@
-FROM python:3.13-slim
+FROM python:3.13-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
 WORKDIR /app
-COPY server.py .
+
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --gid 10001 appgroup \
+    && useradd --uid 10001 \
+       --gid appgroup \
+       --no-create-home appuser
+
+COPY --chown=10001:10001 server.py /app/server.py
+
 USER 10001:10001
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+
 EXPOSE 8080
+
 CMD ["python", "server.py"]
