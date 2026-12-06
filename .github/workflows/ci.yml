@@ -98,23 +98,28 @@ jobs:
           docker images
 
       # Container vulnerability scanning
+      - name: Verify Docker image before scanning
+        run: |
+          echo "Scanning image: $TAG"
+          docker images
+          docker image inspect "$TAG" --format '{{.Id}}'
+
       - name: Trivy vulnerability scan
         uses: aquasecurity/trivy-action@v0.36.0
         with:
+          scan-type: 'image'
           image-ref: ${{ env.TAG }}
           format: 'table'
-          output: 'trivy-report.txt'
+          scanners: 'vuln'
           severity: 'HIGH,CRITICAL'
           ignore-unfixed: true
           exit-code: '1'
-
-      - name: Upload Trivy security report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: trivy-security-report
-          path: trivy-report.txt    
-
+          timeout: '10m'
+        env:
+          TRIVY_DEBUG: 'true'
+          TRIVY_IMAGE_SRC: 'docker'
+          
+           
       # Authenticate using GitHub OIDC
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
