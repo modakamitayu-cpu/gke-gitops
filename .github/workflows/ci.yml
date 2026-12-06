@@ -103,9 +103,17 @@ jobs:
         with:
           image-ref: ${{ env.TAG }}
           format: 'table'
+          output: 'trivy-report.txt'
           severity: 'HIGH,CRITICAL'
           ignore-unfixed: true
           exit-code: '1'
+
+      - name: Upload Trivy security report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-security-report
+          path: trivy-report.txt    
 
       # Authenticate using GitHub OIDC
       - name: Authenticate to Google Cloud
