@@ -5,10 +5,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# Install available OS security patches
 RUN apt-get update \
     && apt-get upgrade -y \
+    && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
+# Create non-root application user
 RUN groupadd --gid 10001 appgroup \
     && useradd --uid 10001 \
        --gid appgroup \

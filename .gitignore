@@ -6,3 +6,4 @@ backend.hcl
 gha-creds-*.json
 __pycache__/
 .env
+trivy-scan/
