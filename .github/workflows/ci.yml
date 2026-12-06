@@ -1,70 +1,198 @@
+
 name: Application CI and GitOps
+
 on:
   push:
     branches: [main]
-    paths: [ 'app/**', '.github/workflows/ci.yml' ]
+    paths:
+      - 'app/**'
+      - '.github/workflows/ci.yml'
+
   pull_request:
-    paths: [ 'app/**', '.github/workflows/ci.yml' ]
+    paths:
+      - 'app/**'
+      - '.github/workflows/ci.yml'
+
+  workflow_dispatch:
+
 permissions:
   contents: read
+
 concurrency:
   group: app-${{ github.ref }}
   cancel-in-progress: false
+
 jobs:
+
+  # Stage 1: Application Testing
   test:
+    name: Application Unit Testing
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - run: cd app && python -m unittest -v
+
+      - name: Run unit tests
+        run: |
+          cd app
+          python -m unittest -v
+
+  # Stage 2: Build, Scan, Publish and GitOps
   publish:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: Build and Publish Application
+
+    if: >-
+      (github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
+
     needs: test
     runs-on: ubuntu-latest
+
     permissions:
       contents: write
       id-token: write
+
     env:
       IMAGE: ${{ vars.GAR_IMAGE }}
+      WIF_PROVIDER: ${{ vars.WIF_PROVIDER }}
+      CI_SERVICE_ACCOUNT: ${{ vars.CI_SERVICE_ACCOUNT }}
+
     steps:
-      - uses: actions/checkout@v4
-      - name: Build
-        run: docker build -t "$IMAGE:$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" app
-      - name: Scan
+
+      # Checkout complete Git history
+      - name: Checkout source code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Validate required repository variables
+      - name: Validate pipeline configuration
+        run: |
+          set -euo pipefail
+
+          for VAR in IMAGE WIF_PROVIDER CI_SERVICE_ACCOUNT; do
+            if [ -z "${!VAR}" ]; then
+              echo "::error::Required variable $VAR is missing"
+              exit 1
+            fi
+          done
+
+          echo "All required variables are configured"
+          echo "Artifact Registry image: $IMAGE"
+          echo "CI service account: $CI_SERVICE_ACCOUNT"
+
+          TAG="$IMAGE:$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+      # Build Docker container
+      - name: Build Docker image
+        run: |
+          docker build -t "$TAG" app
+          docker images
+
+      # Container vulnerability scanning
+      - name: Trivy vulnerability scan
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: '${{ vars.GAR_IMAGE }}:${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}'
-          severity: HIGH,CRITICAL
+          image-ref: ${{ env.TAG }}
+          format: 'table'
+          severity: 'HIGH,CRITICAL'
           ignore-unfixed: true
           exit-code: '1'
-      - uses: google-github-actions/auth@v3
+
+      # Authenticate using GitHub OIDC
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
         with:
-          workload_identity_provider: '${{ vars.WIF_PROVIDER }}'
-          service_account: '${{ vars.CI_SERVICE_ACCOUNT }}'
-      - uses: google-github-actions/setup-gcloud@v3
-      - name: Publish and resolve digest
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.CI_SERVICE_ACCOUNT }}
+
+      # Install and configure Google Cloud CLI
+      - name: Setup Google Cloud CLI
+        uses: google-github-actions/setup-gcloud@v3
+
+      # Verify GCP authentication
+      - name: Verify GCP authentication
         run: |
-          set -euo pipefail
-          TAG="$IMAGE:$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gcloud auth list
+          gcloud config list
+
+      # Configure Artifact Registry authentication
+      - name: Configure Docker authentication
+        run: |
           gcloud auth configure-docker "${IMAGE%%/*}" --quiet
+
+      # Publish Docker image
+      - name: Push image to Artifact Registry
+        run: |
           docker push "$TAG"
-          DIGEST=$(gcloud artifacts docker images describe "$TAG" --format='value(image_summary.digest)')
-          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
-          echo "DIGEST=$DIGEST" >> "$GITHUB_ENV"
-      - name: Update desired state
+
+      # Resolve immutable image digest
+      - name: Resolve image digest
         run: |
           set -euo pipefail
+
+          DIGEST=$(gcloud artifacts docker images describe "$TAG" \
+            --format='value(image_summary.digest)')
+
+          if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Invalid image digest"
+            exit 1
+          fi
+
+          echo "DIGEST=$DIGEST" >> "$GITHUB_ENV"
+          echo "Published image digest: $DIGEST"
+
+      # Update Kubernetes desired state
+      - name: Update GitOps desired state
+        run: |
+          set -euo pipefail
+
           git fetch origin main
           git checkout -B release-config origin/main
-          if [ "$(git log -1 --format=%H -- app .github/workflows/ci.yml)" != "$(git log -1 --format=%H "$GITHUB_SHA" -- app .github/workflows/ci.yml)" ]; then
-            echo 'Newer application change exists; skipping stale release'; exit 0
+
+          CURRENT_COMMIT=$(git log -1 --format=%H -- app .github/workflows/ci.yml)
+          BUILD_COMMIT=$(git log -1 --format=%H "$GITHUB_SHA" -- app .github/workflows/ci.yml)
+
+          if [ "$CURRENT_COMMIT" != "$BUILD_COMMIT" ]; then
+            echo "Newer application change exists; skipping stale release"
+            exit 0
           fi
-          printf 'apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - deployment.yaml\n  - service.yaml\nimages:\n  - name: demo-image\n    newName: %s\n    digest: %s\n' "$IMAGE" "$DIGEST" > gitops/kustomization.yaml
-          git config user.name github-actions[bot]
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          cat > gitops/kustomization.yaml <<EOF
+          apiVersion: kustomize.config.k8s.io/v1beta1
+          kind: Kustomization
+          resources:
+            - deployment.yaml
+            - service.yaml
+          images:
+            - name: demo-image
+              newName: $IMAGE
+              digest: $DIGEST
+          EOF
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           git add gitops/kustomization.yaml
-          git diff --cached --quiet && exit 0
+
+          if git diff --cached --quiet; then
+            echo "No GitOps changes required"
+            exit 0
+          fi
+
           git commit -m "Deploy ${GITHUB_SHA} by digest"
           git push origin HEAD:main
+
+      - name: Pipeline summary
+        run: |
+          echo "CI and GitOps workflow completed"
+          echo "Published image: $TAG"
+          echo "Image digest: $DIGEST"
