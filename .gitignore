@@ -1,9 +1,21 @@
-.terraform/
-*.tfstate*
-*.tfvars
-*.tfplan
-backend.hcl
-gha-creds-*.json
+# Docker archives
+app-image.tar
+gke-demo.tar
+
+# Security scan reports
+security-reports/
+.trivy-cache/
+trivy-report.json
+trivy-report.txt
+
+# Python
 __pycache__/
-.env
-trivy-scan/
+*.pyc
+
+# Google authentication
+gha-creds-*.json
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*

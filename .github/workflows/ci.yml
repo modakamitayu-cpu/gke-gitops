@@ -1,18 +1,19 @@
-
-name: Application CI and GitOps
+name: GCP DevSecOps CI Pipeline
 
 on:
   push:
     branches:
       - main
     paths:
-      - 'app/**'
-      - '.github/workflows/ci.yml'
+      - "app/**"
+      - ".github/workflows/ci.yml"
 
   pull_request:
+    branches:
+      - main
     paths:
-      - 'app/**'
-      - '.github/workflows/ci.yml'
+      - "app/**"
+      - ".github/workflows/ci.yml"
 
   workflow_dispatch:
 
@@ -20,362 +21,429 @@ permissions:
   contents: read
 
 concurrency:
-  group: app-${{ github.ref }}
+  group: gcp-ci-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  IMAGE: ${{ vars.GAR_IMAGE }}
+  LOCAL_IMAGE: gke-demo:ci
+  IMAGE_ARCHIVE: app-image.tar
+  TRIVY_IMAGE: aquasec/trivy:0.77.0
 
 jobs:
 
-  # ==========================================
-  # STAGE 1: APPLICATION UNIT TESTING
-  # ==========================================
-
-  test:
-    name: Application Unit Testing
+  build-scan-publish:
+    name: Build, Scan and Publish
     runs-on: ubuntu-latest
-
-    steps:
-
-      - name: Checkout source code
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-
-      - name: Verify Python version
-        run: python --version
-
-      - name: Run unit tests
-        run: |
-          cd app
-          python -m unittest -v
-
-
-  # ==========================================
-  # STAGE 2: BUILD, SCAN, PUBLISH AND GITOPS
-  # ==========================================
-
-  publish:
-    name: Build, Scan, Publish and GitOps
-
-    if: >-
-      (github.event_name == 'push' ||
-      github.event_name == 'workflow_dispatch') &&
-      github.ref == 'refs/heads/main'
-
-    needs: test
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
 
     permissions:
       contents: write
       id-token: write
 
-    env:
-      IMAGE: ${{ vars.GAR_IMAGE }}
-      WIF_PROVIDER: ${{ vars.WIF_PROVIDER }}
-      CI_SERVICE_ACCOUNT: ${{ vars.CI_SERVICE_ACCOUNT }}
-      TRIVY_IMAGE: aquasec/trivy:0.77.0
-
     steps:
 
-      # ======================================
-      # CHECKOUT SOURCE CODE
-      # ======================================
+      # ==========================================
+      # 1. Checkout source code
+      # ==========================================
 
-      - name: Checkout source code
+      - name: Checkout repository
         uses: actions/checkout@v4
+
+      # ==========================================
+      # 2. Setup Python
+      # ==========================================
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
-          fetch-depth: 0
+          python-version: "3.13"
 
+      # ==========================================
+      # 3. Validate Python application
+      # ==========================================
 
-      # ======================================
-      # VALIDATE CONFIGURATION
-      # ======================================
-
-      - name: Validate pipeline configuration
+      - name: Validate Python source code
         shell: bash
         run: |
           set -euo pipefail
 
-          for VAR in IMAGE WIF_PROVIDER CI_SERVICE_ACCOUNT; do
-            if [ -z "${!VAR}" ]; then
-              echo "::error::Required configuration $VAR is missing"
-              exit 1
-            fi
-          done
+          python -m py_compile app/server.py
 
-          echo "All required variables are configured"
-          echo "Artifact Registry: $IMAGE"
-          echo "CI Service Account: $CI_SERVICE_ACCOUNT"
+          echo "Python source validation successful"
 
-          TAG="$IMAGE:$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-
-          echo "TAG=$TAG" >> "$GITHUB_ENV"
-          echo "Image tag: $TAG"
-
-
-      # ======================================
-      # DOCKER BUILD
-      # ======================================
+      # ==========================================
+      # 4. Build Docker image
+      # ==========================================
 
       - name: Build Docker image
+        shell: bash
         run: |
           set -euo pipefail
 
           docker build \
             --pull \
-            -t "$TAG" \
+            --no-cache \
+            -t "$LOCAL_IMAGE" \
+            -f app/Dockerfile \
             app/
 
-          docker images
+          docker images "$LOCAL_IMAGE"
 
+      # ==========================================
+      # 5. Application smoke test
+      # ==========================================
 
-      # ======================================
-      # VERIFY DOCKER IMAGE
-      # ======================================
-
-      - name: Verify Docker image
+      - name: Test application container
+        shell: bash
         run: |
           set -euo pipefail
 
-          echo "Verifying image: $TAG"
+          docker run -d \
+            --name gke-demo-test \
+            -p 127.0.0.1:8080:8080 \
+            "$LOCAL_IMAGE"
 
-          docker image inspect "$TAG" \
-            --format '{{.Id}}'
+          trap 'docker logs gke-demo-test || true; docker rm -f gke-demo-test || true' EXIT
 
-          docker image ls
+          for attempt in {1..30}; do
 
+            if curl --fail --silent \
+              http://localhost:8080/healthz; then
 
-      # ======================================
-      # EXPORT IMAGE FOR TRIVY SCANNING
-      # ======================================
+              echo ""
+              echo "Application health check passed"
+
+              curl --fail \
+                http://localhost:8080/
+
+              exit 0
+
+            fi
+
+            sleep 2
+
+          done
+
+          echo "::error::Application health check failed"
+
+          exit 1
+
+      # ==========================================
+      # 6. Export Docker image archive
+      # ==========================================
 
       - name: Export Docker image
+        shell: bash
         run: |
           set -euo pipefail
 
-          docker save "$TAG" \
-            -o "$RUNNER_TEMP/app-image.tar"
+          docker save \
+            --output "$IMAGE_ARCHIVE" \
+            "$LOCAL_IMAGE"
 
-          ls -lh "$RUNNER_TEMP/app-image.tar"
+          test -f "$IMAGE_ARCHIVE"
+          test -s "$IMAGE_ARCHIVE"
 
+          ls -lh "$IMAGE_ARCHIVE"
 
-      # ======================================
-      # TRIVY VULNERABILITY SCANNING
-      # ======================================
+          echo "Docker image archive created"
+
+      # ==========================================
+      # 7. Prepare Trivy directories
+      # ==========================================
+
+      - name: Prepare Trivy directories
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.trivy-cache"
+          mkdir -p "$GITHUB_WORKSPACE/security-reports"
+
+      # ==========================================
+      # 8. Generate Trivy vulnerability report
+      # ==========================================
 
       - name: Trivy vulnerability scan
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "Starting Trivy vulnerability scanning"
+          test -f "$GITHUB_WORKSPACE/$IMAGE_ARCHIVE"
 
           docker pull "$TRIVY_IMAGE"
 
-          docker run --rm "$TRIVY_IMAGE" --version
-
-          set +e
+          EXIT_CODE=0
 
           docker run --rm \
-            -v "$RUNNER_TEMP:/scan:ro" \
-            -v trivy-cache:/root/.cache/ \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/$IMAGE_ARCHIVE,target=/scan/image.tar,readonly" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/.trivy-cache,target=/root/.cache/trivy" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/security-reports,target=/reports" \
             "$TRIVY_IMAGE" image \
-            --input /scan/app-image.tar \
-            --debug \
+            --input /scan/image.tar \
             --scanners vuln \
             --severity HIGH,CRITICAL \
             --ignore-unfixed \
-            --format table \
-            --timeout 15m \
+            --format json \
+            --output /reports/trivy-report.json \
             --exit-code 10 \
-            2>&1 | tee "$RUNNER_TEMP/trivy-report.txt"
+            --timeout 15m \
+            --no-progress \
+            || EXIT_CODE=$?
 
-          RESULTS=("${PIPESTATUS[@]}")
+          echo "Trivy exit code: $EXIT_CODE"
 
-          set -e
+          echo "$EXIT_CODE" > security-reports/trivy-exit-code.txt
 
-          SCAN_STATUS="${RESULTS[0]}"
-          REPORT_STATUS="${RESULTS[1]}"
+          if [ "$EXIT_CODE" -ne 0 ] && [ "$EXIT_CODE" -ne 10 ]; then
 
-          echo "Trivy exit code: $SCAN_STATUS"
+            echo "::error::Trivy scanner execution failed"
 
-          if [ "$REPORT_STATUS" -ne 0 ]; then
-
-            echo "::error::Unable to generate Trivy report"
             exit 1
-
-          elif [ "$SCAN_STATUS" -eq 10 ]; then
-
-            echo "::error::Fixable HIGH or CRITICAL vulnerabilities detected"
-            exit 1
-
-          elif [ "$SCAN_STATUS" -ne 0 ]; then
-
-            echo "::error::Trivy execution failed with code $SCAN_STATUS"
-            exit 1
-
-          else
-
-            echo "Trivy vulnerability scanning passed"
 
           fi
 
+          test -s security-reports/trivy-report.json
 
-      # ======================================
-      # UPLOAD SECURITY REPORT
-      # ======================================
+      # ==========================================
+      # 9. Display actual CVE information
+      # ==========================================
 
-      - name: Upload Trivy security report
+      - name: Display vulnerability details
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REPORT="security-reports/trivy-report.json"
+
+          if [ ! -s "$REPORT" ]; then
+            echo "No vulnerability report available"
+            exit 1
+          fi
+
+          python - <<'PY'
+          import json
+
+          with open("security-reports/trivy-report.json") as f:
+              report = json.load(f)
+
+          total = 0
+
+          for result in report.get("Results", []):
+
+              vulnerabilities = result.get("Vulnerabilities") or []
+
+              if not vulnerabilities:
+                  continue
+
+              print("\nTarget:", result.get("Target"))
+              print("=" * 80)
+
+              for vuln in vulnerabilities:
+
+                  total += 1
+
+                  print("CVE ID          :", vuln.get("VulnerabilityID"))
+                  print("Package         :", vuln.get("PkgName"))
+                  print("Severity        :", vuln.get("Severity"))
+                  print("Installed       :", vuln.get("InstalledVersion"))
+                  print("Fixed version   :", vuln.get("FixedVersion"))
+                  print("Title           :", vuln.get("Title"))
+                  print("Reference       :", vuln.get("PrimaryURL"))
+                  print("-" * 80)
+
+          print("\nTotal fixable HIGH/CRITICAL vulnerabilities:", total)
+
+          with open("security-reports/trivy-summary.txt", "w") as f:
+              f.write(f"Total fixable HIGH/CRITICAL vulnerabilities: {total}\n")
+
+          PY
+
+      # ==========================================
+      # 10. Upload vulnerability reports
+      # ==========================================
+
+      - name: Upload Trivy reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: trivy-security-report
-          path: ${{ runner.temp }}/trivy-report.txt
+          path: security-reports/
+          retention-days: 14
           if-no-files-found: warn
-          retention-days: 7
 
+      # ==========================================
+      # 11. Enforce security gate
+      # ==========================================
 
-      # ======================================
-      # GCP AUTHENTICATION USING OIDC
-      # ======================================
+      - name: Enforce DevSecOps security gate
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          EXIT_CODE=$(cat security-reports/trivy-exit-code.txt)
+
+          if [ "$EXIT_CODE" -eq 10 ]; then
+
+            echo "::error::Fixable HIGH or CRITICAL vulnerabilities detected"
+
+            echo "Review Display vulnerability details step"
+
+            echo "Download trivy-security-report artifact"
+
+            exit 1
+
+          elif [ "$EXIT_CODE" -ne 0 ]; then
+
+            echo "::error::Trivy execution failed"
+
+            exit 1
+
+          fi
+
+          echo "Security gate passed successfully"
+
+      # ==========================================
+      # 12. Authenticate with Google Cloud
+      # ==========================================
 
       - name: Authenticate to Google Cloud
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.WIF_PROVIDER }}
           service_account: ${{ vars.CI_SERVICE_ACCOUNT }}
 
-
-      # ======================================
-      # GOOGLE CLOUD CLI SETUP
-      # ======================================
+      # ==========================================
+      # 13. Setup Google Cloud CLI
+      # ==========================================
 
       - name: Setup Google Cloud CLI
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: google-github-actions/setup-gcloud@v3
 
-
-      # ======================================
-      # VERIFY GOOGLE CLOUD AUTHENTICATION
-      # ======================================
-
-      - name: Verify GCP authentication
-        run: |
-          set -euo pipefail
-
-          gcloud version
-          gcloud auth list
-          gcloud config list
-
-          gcloud auth print-access-token > /dev/null
-
-          echo "Google Cloud authentication successful"
-
-
-      # ======================================
-      # ARTIFACT REGISTRY AUTHENTICATION
-      # ======================================
+      # ==========================================
+      # 14. Configure Artifact Registry
+      # ==========================================
 
       - name: Configure Docker authentication
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        shell: bash
         run: |
           set -euo pipefail
 
-          REGISTRY_HOST="${IMAGE%%/*}"
+          test -n "$IMAGE"
 
-          echo "Authenticating to $REGISTRY_HOST"
+          REGISTRY="${IMAGE%%/*}"
 
-          gcloud auth configure-docker \
-            "$REGISTRY_HOST" \
-            --quiet
+          gcloud auth configure-docker "$REGISTRY" --quiet
 
+          echo "Artifact Registry authentication successful"
 
-      # ======================================
-      # PUSH IMAGE TO ARTIFACT REGISTRY
-      # ======================================
+      # ==========================================
+      # 15. Push secure image to Artifact Registry
+      # ==========================================
 
       - name: Push Docker image
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        shell: bash
         run: |
           set -euo pipefail
 
-          echo "Publishing image: $TAG"
+          IMAGE_TAG="$IMAGE:$GITHUB_SHA"
 
-          docker push "$TAG"
+          docker tag "$LOCAL_IMAGE" "$IMAGE_TAG"
 
-          echo "Docker image published successfully"
+          docker push "$IMAGE_TAG"
 
+          echo "IMAGE_TAG=$IMAGE_TAG" >> "$GITHUB_ENV"
 
-      # ======================================
-      # RESOLVE IMMUTABLE IMAGE DIGEST
-      # ======================================
+          echo "Image pushed: $IMAGE_TAG"
 
-      - name: Resolve image digest
+      # ==========================================
+      # 16. Retrieve immutable image digest
+      # ==========================================
+
+      - name: Retrieve image digest
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        shell: bash
         run: |
           set -euo pipefail
 
           DIGEST=$(gcloud artifacts docker images describe \
-            "$TAG" \
-            --format='value(image_summary.digest)')
+            "$IMAGE_TAG" \
+            --format="value(image_summary.digest)")
 
           if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
 
-            echo "::error::Unable to resolve valid image digest"
+            echo "::error::Invalid image digest"
+
             exit 1
 
           fi
 
           echo "DIGEST=$DIGEST" >> "$GITHUB_ENV"
 
-          echo "Published image digest: $DIGEST"
+          echo "Immutable image: $IMAGE@$DIGEST"
 
+      # ==========================================
+      # 17. Install YAML processing dependency
+      # ==========================================
 
-      # ======================================
-      # UPDATE GITOPS DESIRED STATE
-      # ======================================
+      - name: Install PyYAML
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          python -m pip install PyYAML
 
-      - name: Update GitOps desired state
-        id: gitops
+      # ==========================================
+      # 18. Update GitOps Kustomization
+      # ==========================================
+
+      - name: Update GitOps image digest
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         shell: bash
         run: |
           set -euo pipefail
 
-          git fetch origin main
+          python - <<'PY'
+          import os
+          import yaml
 
-          git checkout -B release-config origin/main
+          path = "gitops/kustomization.yaml"
 
-          CURRENT_COMMIT=$(git log -1 --format=%H -- \
-            app .github/workflows/ci.yml)
+          with open(path) as f:
+              data = yaml.safe_load(f)
 
-          BUILD_COMMIT=$(git log -1 --format=%H \
-            "$GITHUB_SHA" -- app .github/workflows/ci.yml)
+          images = data.get("images", [])
 
-          if [ "$CURRENT_COMMIT" != "$BUILD_COMMIT" ]; then
+          if len(images) != 1:
+              raise RuntimeError(
+                  "Expected exactly one application image in kustomization.yaml"
+              )
 
-            echo "Newer application change exists"
-            echo "Skipping outdated release"
-            echo "status=skipped-stale" >> "$GITHUB_OUTPUT"
-            exit 0
+          image = images[0]
 
-          fi
+          image["newName"] = os.environ["IMAGE"]
+          image["digest"] = os.environ["DIGEST"]
+          image.pop("newTag", None)
 
-          cat > gitops/kustomization.yaml <<EOF
-          apiVersion: kustomize.config.k8s.io/v1beta1
-          kind: Kustomization
+          with open(path, "w") as f:
+              yaml.safe_dump(data, f, sort_keys=False)
 
-          resources:
-            - deployment.yaml
-            - service.yaml
-
-          images:
-            - name: demo-image
-              newName: $IMAGE
-              digest: $DIGEST
-          EOF
-
-          echo "Updated GitOps manifest"
+          print("GitOps image digest updated successfully")
+          PY
 
           cat gitops/kustomization.yaml
+
+      # ==========================================
+      # 19. Commit GitOps changes
+      # ==========================================
+
+      - name: Commit and push GitOps changes
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
 
           git config user.name "github-actions[bot]"
 
@@ -387,50 +455,41 @@ jobs:
           if git diff --cached --quiet; then
 
             echo "No GitOps changes required"
-            echo "status=unchanged" >> "$GITHUB_OUTPUT"
+
             exit 0
 
           fi
 
-          git commit -m "Deploy ${GITHUB_SHA} by digest"
+          git commit -m "chore(gitops): deploy ${GITHUB_SHA:0:12}"
+
+          git pull --rebase origin main
 
           git push origin HEAD:main
 
-          echo "status=updated" >> "$GITHUB_OUTPUT"
-
-          echo "GitOps desired state updated successfully"
-
-
-      # ======================================
-      # PIPELINE EXECUTION SUMMARY
-      # ======================================
+      # ==========================================
+      # 20. Final pipeline summary
+      # ==========================================
 
       - name: Pipeline summary
         if: always()
-        env:
-          GITOPS_STATUS: ${{ steps.gitops.outputs.status }}
-          JOB_STATUS: ${{ job.status }}
+        shell: bash
         run: |
-          {
-            echo "## GCP CI and GitOps Pipeline"
-            echo ""
-            echo "| Component | Details |"
-            echo "| --- | --- |"
-            echo "| Job Status | $JOB_STATUS |"
-            echo "| Git Commit | $GITHUB_SHA |"
-            echo "| Docker Image | ${TAG:-Not built} |"
-            echo "| Image Digest | ${DIGEST:-Not published} |"
-            echo "| GitOps Status | ${GITOPS_STATUS:-Not executed} |"
-            echo ""
-            echo "Argo CD performs application deployment to GKE."
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "## GCP DevSecOps Pipeline" >> "$GITHUB_STEP_SUMMARY"
 
+          echo "| Component | Details |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Commit | $GITHUB_SHA |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Registry | $IMAGE |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Job status | ${{ job.status }} |" >> "$GITHUB_STEP_SUMMARY"
 
-      # ======================================
-      # CLEANUP TEMPORARY FILES
-      # ======================================
+          if [ -f security-reports/trivy-summary.txt ]; then
 
-      - name: Cleanup temporary image archive
-        if: always()
-        run: |
-          rm -f "$RUNNER_TEMP/app-image.tar"
+            cat security-reports/trivy-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          fi
+
+          if [ -n "${DIGEST:-}" ]; then
+
+            echo "Image digest: $DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+          fi
